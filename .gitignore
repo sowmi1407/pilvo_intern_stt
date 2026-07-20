@@ -1,0 +1,12 @@
+env/
+__pycache__/
+eot_data/
+model_en.joblib
+model_pooled.joblib
+model_pooled2.joblib
+preds_en.csv
+preds_en_pooled.csv
+preds_hi_from_en.csv
+preds_hi_pooled.csv
+holdout_preds.csv
+holdout_labels.csv

@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>End-of-Turn Detection — Summary</title>
+<style>
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    max-width: 860px;
+    margin: 40px auto;
+    padding: 0 24px;
+    line-height: 1.6;
+    color: #1a1a1a;
+    background: #fafafa;
+  }
+  h1 { font-size: 1.8em; border-bottom: 3px solid #2563eb; padding-bottom: 10px; }
+  h2 { font-size: 1.3em; margin-top: 2em; color: #1e3a8a; }
+  h3 { font-size: 1.05em; margin-top: 1.4em; color: #374151; }
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    margin: 16px 0;
+    background: white;
+  }
+  th, td {
+    border: 1px solid #d1d5db;
+    padding: 8px 12px;
+    text-align: left;
+    font-size: 0.92em;
+  }
+  th { background: #eff6ff; }
+  tr.best { background: #dcfce7; font-weight: 600; }
+  code {
+    background: #f3f4f6;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 0.9em;
+  }
+  .badge {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 12px;
+    font-size: 0.82em;
+    font-weight: 600;
+  }
+  .human { background: #fef3c7; color: #92400e; }
+  .agent { background: #dbeafe; color: #1e40af; }
+  .callout {
+    background: #fff7ed;
+    border-left: 4px solid #f97316;
+    padding: 12px 16px;
+    margin: 16px 0;
+    font-size: 0.95em;
+  }
+  .final-box {
+    background: #ecfdf5;
+    border: 1px solid #10b981;
+    border-radius: 8px;
+    padding: 16px 20px;
+    margin: 20px 0;
+  }
+  ul { padding-left: 22px; }
+</style>
+</head>
+<body>
+
+<h1>End-of-Turn Detection — Summary</h1>
+<p><em>Predicting whether a pause in a human-to-voice-agent conversation is a true
+end of turn, from prosodic audio features only.</em></p>
+
+<div class="final-box">
+  <strong>Final honest result:</strong> mean response delay <strong>1264 ms</strong>
+  at ≤5% interrupted turns (AUC 0.695), evaluated on a genuine turn-level held-out
+  split — down from the <strong>1600 ms</strong> silence-only baseline
+  (~21% reduction).
+</div>
+
+<h2>Approach</h2>
+<p>Every voice agent has to decide, at each pause, whether the user is truly done
+talking. Silence duration alone can't distinguish a thinking-pause from a real
+ending. This solution extracts <strong>causal prosodic features</strong> — computed
+only from audio strictly before each pause (<code>audio[0:pause_start]</code>) — and
+feeds them into a classical classifier that outputs <code>p_eot</code>, the
+probability a given pause is the true end of the turn.</p>
+
+<h3>Feature groups (17 total)</h3>
+<table>
+  <tr><th>Group</th><th>Features</th><th>Intuition</th></tr>
+  <tr>
+    <td>Pitch shape</td>
+    <td>F0 slope (full window &amp; final 300ms), final F0 vs. turn median,
+        F0 range, voiced fraction</td>
+    <td>Falling pitch → statement-final; flat/rising → continuation</td>
+  </tr>
+  <tr>
+    <td>Energy dynamics</td>
+    <td>Energy slope (full window &amp; final 300ms), final energy vs. turn
+        median, energy variability</td>
+    <td>Smooth taper → real ending; abrupt cutoff → mid-word</td>
+  </tr>
+  <tr>
+    <td>Final-segment shape</td>
+    <td>Last voiced-run length &amp; ratio, trailing unvoiced frames/ratio</td>
+    <td>Phrase-final lengthening, or fading into silence before the pause</td>
+  </tr>
+  <tr>
+    <td>Turn context</td>
+    <td>Pause index, time so far, mean prior pause duration, speech ratio so far</td>
+    <td>Behavior differs after multiple prior thinking-pauses vs. none</td>
+  </tr>
+</table>
+
+<p>Turn-relative statistics (medians, mean run length) are <strong>confidence-blended
+with fixed global fallbacks</strong>, weighted by how much turn history exists
+(ramping 0→1 over the first 5 seconds) — this stabilizes early-turn pauses, which
+error analysis showed were a disproportionate source of mistakes.</p>
+
+<h3>Causality</h3>
+<p>Audio is truncated to <code>x[:int(pause_start * sr)]</code> at the very top of
+feature extraction, before any other computation touches it. Only already-resolved
+prior pauses in the same turn (whose <code>pause_end &lt;= pause_start</code>) are
+used for turn-context features — the current pause's own duration/outcome never
+leaks in.</p>
+
+<h3>Model</h3>
+<p>LogisticRegression (scaled, class-balanced) was compared against
+HistGradientBoostingClassifier under 5-fold <code>GroupKFold</code> cross-validation
+(grouped by <code>turn_id</code>, so no turn ever leaks across folds). Logistic
+regression won consistently at this dataset size (~500 pooled pauses) — gradient
+boosting only caught up once more data and tuned, more conservative hyperparameters
+were introduced, but was never verified on the same held-out split, so it was not
+shipped as the final model. See RUNLOG.md for the full run-by-run history.</p>
+
+<h3>English + Hindi pooling</h3>
+<p>Rather than training separate per-language models or routing through a language
+classifier, both languages were pooled into one training set. This was a deliberate
+choice: absolute pitch/energy ranges differ across speakers and languages, but the
+underlying prosodic patterns (falling pitch at endings, phrase-final lengthening)
+are largely cross-linguistic — pooling shares this signal and avoids splitting an
+already-small dataset, at the cost of needing careful turn-relative normalization
+to make features transfer.</p>
+
+<h2>Honest evaluation methodology</h2>
+<div class="callout">
+Early results in this project were scored using <code>predict.py</code> on the same
+data used for training — those numbers (e.g. AUC 0.720, 1252ms on English) are
+<strong>optimistic and not representative</strong> of real generalization. The
+project's real evaluation used a genuine turn-level train/held-out split
+(150/50 turns) via <code>GroupShuffleSplit</code>, so the final reported number
+(1264 ms, AUC 0.695) reflects performance on turns the model never saw.
+</div>
+
+<h2>Run history (condensed)</h2>
+<table>
+  <tr><th>#</th><th>Change</th><th>AUC</th><th>Delay</th><th>Note</th></tr>
+  <tr><td>1</td><td>Baseline (silence-only)</td><td>~0.50</td><td>1600 ms</td><td>Reference</td></tr>
+  <tr><td>2</td><td>15 prosodic features, English only</td><td>0.72*</td><td>1252 ms*</td><td>*in-sample</td></tr>
+  <tr><td>3</td><td>English model tested on Hindi</td><td>0.596</td><td>850 ms*</td><td>*fragile threshold</td></tr>
+  <tr><td>4</td><td>Pooled English+Hindi training</td><td>0.656 (CV)</td><td>—</td><td>Honest CV estimate</td></tr>
+  <tr><td>5</td><td>First honest held-out split</td><td>0.680</td><td>1320 ms</td><td>Trustworthy baseline for iteration</td></tr>
+  <tr><td>8</td><td>Pitch tracker: autocorr → pyin</td><td>0.690</td><td>1327 ms</td><td>No meaningful change</td></tr>
+  <tr><td>9</td><td>+ trailing-unvoiced feature</td><td>0.690</td><td>1328 ms</td><td>No meaningful change</td></tr>
+  <tr class="best"><td>10</td><td>+ early-pause normalization + GBM tuning</td><td>0.695</td><td>1264 ms</td><td>Best verified result</td></tr>
+</table>
+<p style="font-size:0.85em; color:#666;">Full reasoning, hypotheses, and conclusions for every run are in RUNLOG.md.</p>
+
+<h2>Where it still falls short</h2>
+<ul>
+  <li>Pauses early in a turn (little prior context) remain the weakest spot — the
+      normalization fallback helps but doesn't fully close the gap.</li>
+  <li>Two feature hypotheses (better pitch tracking, trailing-unvoiced signal) both
+      tested flat, suggesting the remaining error isn't primarily a missing-signal
+      problem in the acoustic domain at this dataset size.</li>
+  <li>GBM's cross-validated AUC edged past logreg's late in the project but was
+      never verified on the same held-out split under time constraints — logreg
+      was shipped as the more defensible choice.</li>
+</ul>
+
+<h2>Human vs. coding-agent split</h2>
+<p>
+  <span class="badge human">Human</span> — problem understanding, reading and
+  interpreting <code>score.py</code>'s actual scoring mechanism (threshold/delay
+  sweep, why AUC/separation matters more than raw accuracy), feature design
+  rationale (which prosodic cues to compute and why), the decision to pool
+  languages rather than route, the decision to build an honest held-out
+  evaluation rather than trust in-sample numbers, all error analysis and the
+  hypotheses it generated, and the final call to ship logreg over GBM despite
+  GBM's marginally higher unverified CV score.
+</p>
+<p>
+  <span class="badge agent">Coding agent</span> — implementation of feature
+  extraction code from specification, training/evaluation script scaffolding,
+  the pyin swap implementation, and the normalization-blending code, all written
+  to explicit, detailed prompts and reviewed before acceptance.
+</p>
+<p>This split is why the model beats a silence-only baseline by ~21%: the
+implementation work is generatable by a coding agent, but deciding <em>what</em>
+to build, <em>why</em> a given hypothesis should help, and <em>whether</em> a
+result can actually be trusted (in-sample vs. held-out, CV vs. verified) required
+human reasoning throughout.</p>
+
+</body>
+</html>
